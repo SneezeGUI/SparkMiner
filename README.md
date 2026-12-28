@@ -395,7 +395,7 @@ If you don't need live stats and want maximum stability:
 |------|-----|------|-----|-------|
 | **Public Pool** | `public-pool.io` | `21496` | 0% | Recommended, solo mining |
 | **FindMyBlock EU** | `eu.findmyblock.xyz` | `3335` | 0% | Solo mining, EU server |
-| **SoloLuck** | `stratum.sololuck.io` | `3335` | 0% | Solo mining, minimum difficulty 1 |
+| **SoloLuck** | `stratum.sololuck.io` | `3336` | 0% | Solo mining, made for small boards: first share within a minute or two |
 | **CKPool Solo** | `solo.ckpool.org` | `3333` | 0.5% | Solo mining |
 | **Braiins Pool** | `stratum.braiins.com` | `3333` | 2% | Pooled mining |
 
