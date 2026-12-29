@@ -443,6 +443,15 @@ static void handleNative() {
     kNum(s, "templates", sn.templates);
     kU64(s, "session_hashes", sn.sessionHashes);
     kU64(s, "total_hashes", sn.lifetimeHashes);
+    miner_core_stats_t cs;
+    miner_get_core_stats(&cs);
+    kU64(s, "hashes_core0", cs.hashesCore0);
+    kU64(s, "hashes_core1", cs.hashesCore1);
+    if (cs.shaLoop[0]) {
+        kStr(s, "sha_loop", cs.shaLoop);
+        kNum(s, "hw_candidates", cs.hwCandidates);
+        kNum(s, "hw_unconfirmed", cs.hwUnconfirmed);
+    }
     kNum(s, "uptime", sn.uptime);
     kNum(s, "total_uptime", sn.totalUptime);
     kNum(s, "pool_latency_ms", sn.avgLatency);

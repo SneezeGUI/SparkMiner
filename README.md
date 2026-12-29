@@ -766,6 +766,7 @@ Contributions are welcome! Please:
 - **bmorcelli** - [Launcher](https://github.com/bmorcelli/Launcher) & bootloader magic
 - **BitsyMiner** - Pipelined SHA-256 assembly inspiration
 - **NerdMiner** - Stratum protocol reference
+- **[NerdMiner-Modded](https://github.com/HenrysCat/NerdMiner-Modded)** by HenrysCat (MIT) - Timed hardware SHA loop and assembly software SHA for the classic ESP32
 - **ESP32 Community** - Hardware documentation
 
 ---
