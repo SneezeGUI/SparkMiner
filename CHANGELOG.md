@@ -7,6 +7,7 @@ All notable changes to SparkMiner will be documented in this file.
 ### Added
 - **Local stats API and settings page** (issue #12, opt-in, default OFF): AxeOS-compatible `/api/system/info` and `/api/system/statistics`, native `/api/sparkminer`, `/api/log`, mDNS announcement and an authenticated `/settings` page (WiFi, pools, display, access). See `WEB_API.md`.
 - **LILYGO T-Display S3 compact layout** for the 170x320 panel (landscape and portrait) and a second-button backlight toggle.
+- **Firmware update over the network** at `/update` (same login as `/settings`): checks chip, board and image type before writing, and returns to the previous firmware if the new one does not come up. The first install of a version with this feature still needs USB. The CYD 2-USB target now uses a flash layout with two app slots (`partitions_4mb_ota.csv`).
 
 ### Fixed
 - **ESP32-S3 hashrate**: `miner_sha256_header` runs from IRAM. The ~20 KB straight-line hot path thrashed the 16 KB instruction cache and limited the S3 to ~1.3 KH/s; it now reaches ~49 KH/s.

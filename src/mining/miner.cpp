@@ -41,6 +41,7 @@
 
 // Mining state
 static volatile bool s_miningActive = false;
+static volatile bool s_miningPaused = false;    // Firmware update in progress
 static volatile bool s_core0Mining = false;
 static volatile bool s_core1Mining = false;
 
@@ -405,7 +406,7 @@ void miner_init() {
 }
 
 void miner_start_job(const stratum_job_t *job) {
-    if (!job) return;
+    if (!job || s_miningPaused) return;
 
     // Wait for any active mining to stop
     s_miningActive = false;
@@ -458,11 +459,16 @@ void miner_start_job(const stratum_job_t *job) {
 
     xSemaphoreGive(s_jobMutex);
 
-    s_miningActive = true;
+    s_miningActive = !s_miningPaused;
 }
 
 void miner_stop() {
     s_miningActive = false;
+}
+
+void miner_set_paused(bool paused) {
+    s_miningPaused = paused;
+    if (paused) s_miningActive = false;
 }
 
 bool miner_is_running() {

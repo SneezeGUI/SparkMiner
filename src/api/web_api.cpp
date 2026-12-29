@@ -10,6 +10,9 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <esp_mac.h>
+#include <esp_ota_ops.h>
+#include <esp_app_format.h>
+#include <Update.h>
 #include <stdarg.h>
 #include <board_config.h>
 #include "web_api.h"
@@ -369,7 +372,7 @@ static void handleSystemInfo() {
     kStr(s, "version", AUTO_VERSION);
     kStr(s, "axeOSVersion", AUTO_VERSION);
     kStr(s, "idfVersion", esp_get_idf_version());
-    kStr(s, "runningPartition", "app0");
+    kStr(s, "runningPartition", esp_ota_get_running_partition()->label);
     kStr(s, "hostname", s_hostname);
     kStr(s, "fullHostname", fullHost);
     kStr(s, "mdnsHostname", s_hostname);
@@ -421,7 +424,7 @@ static void handleNative() {
     live_stats_get_copy(&ls);
 
     String s;
-    s.reserve(900);
+    s.reserve(1100);
     s = "{";
     kNum(s, "hashrate", sn.hashRateHs, 1);
     kNum(s, "hashrate_1m", sn.hr1m, 1);
@@ -453,6 +456,8 @@ static void handleNative() {
     kNum(s, "block_height", ls.blockValid ? ls.blockHeight : 0);
     kStr(s, "version", AUTO_VERSION);
     kStr(s, "board", BOARD_NAME);
+    kStr(s, "build", __DATE__ " " __TIME__);
+    kStr(s, "partition", esp_ota_get_running_partition()->label);
     closeObj(s);
 
     sendCors();
@@ -569,6 +574,7 @@ static void handleLog() {
 }
 
 #include "web_settings.h"
+#include "web_update.h"
 
 static void handleRestart() {
     sendCors();
@@ -587,7 +593,7 @@ static void handleRoot() {
     takeSnapshot(&sn);
     const miner_config_t *cfg = nvs_config_get();
     const char *poolName = sn.poolConnected ? stratum_get_pool() : cfg->poolUrl;
-    char buf[1700];
+    char buf[1800];
     snprintf(buf, sizeof(buf),
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -602,8 +608,8 @@ static void handleRoot() {
         "<tr><td>Pool</td><td>%s (%s)</td></tr>"
         "<tr><td>Wallet</td><td>%s</td></tr>"
         "<tr><td>Uptime</td><td>%lu s</td></tr>"
-        "<tr><td>Version</td><td>%s</td></tr></table>"
-        "<p><a href='/settings'>Settings</a></p>"
+        "<tr><td>Version</td><td>%s (built " __DATE__ ")</td></tr></table>"
+        "<p><a href='/settings'>Settings</a> &middot; <a href='/update'>Firmware update</a></p>"
         "<p><a href='/api/system/info'>/api/system/info</a><br>"
         "<a href='/api/system/statistics'>/api/system/statistics</a><br>"
         "<a href='/api/sparkminer'>/api/sparkminer</a><br>"
@@ -656,6 +662,8 @@ static void web_api_task(void *param) {
     s_server->on("/settings", HTTP_GET, handleSettingsGet);
     s_server->on("/settings", HTTP_POST, handleSettingsPost);
     s_server->on("/settings/reset", HTTP_POST, handleSettingsReset);
+    s_server->on("/update", HTTP_GET, handleUpdateGet);
+    s_server->on("/update", HTTP_POST, handleUpdatePost, handleUpdateUpload);
     s_server->on("/", HTTP_GET, handleRoot);
     s_server->on("/api/system/info", HTTP_GET, handleSystemInfo);
     s_server->on("/api/system/statistics", HTTP_GET, handleStatistics);
@@ -671,6 +679,7 @@ static void web_api_task(void *param) {
     for (;;) {
         sampleTick();
         settingsTick();
+        updateTick();
 
         bool connected = (WiFi.status() == WL_CONNECTED);
         if (connected) {
@@ -699,6 +708,7 @@ void web_api_start() {
     if (s_running) return;
     if (!nvs_api_enabled()) {
         Serial.println("[API] Local stats API disabled (enable in config portal)");
+        esp_ota_mark_app_valid_cancel_rollback();   // No web server to confirm an update later
         return;
     }
 

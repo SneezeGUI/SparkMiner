@@ -41,6 +41,12 @@ void miner_start_job(const stratum_job_t *job);
 void miner_stop();
 
 /**
+ * Pause mining and ignore new jobs (firmware update).
+ * After resuming, mining starts with the next job from the pool.
+ */
+void miner_set_paused(bool paused);
+
+/**
  * Check if mining is active
  */
 bool miner_is_running();

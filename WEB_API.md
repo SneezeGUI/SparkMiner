@@ -28,6 +28,7 @@ The miner announces itself via mDNS as `http://sparkminer-xxxx.local/` (`xxxx` =
 | GET | `/settings` | Settings page (HTTP Basic auth) |
 | POST | `/settings` | Save settings and restart |
 | POST | `/settings/reset` | Factory reset |
+| GET, POST | `/update` | Firmware update (HTTP Basic auth) |
 | POST | `/api/system/restart` | Restart the miner |
 
 The wallet address is masked in API responses unless "Wallet in API" is set to *Full address*.
@@ -43,6 +44,24 @@ It edits WiFi, wallet, primary/backup pool, display options, live stats and API 
 Saving restarts the miner. If a new WiFi network cannot be joined, the miner returns to the
 previous credentials on the next boot. The pool field accepts `host`, `host:port` and
 `stratum+tcp://host:port`. POST requests with a foreign `Origin` header are rejected.
+
+## Firmware update
+
+Open `http://<ip>/update`, choose the `*_firmware.bin` for your board (not `*_factory.bin`) and
+start the update. Mining pauses while the file is written, settings are kept, and the miner
+restarts by itself. From a script:
+
+```
+curl -u admin:<password> -F "firmware=@firmware.bin" http://<ip>/update
+```
+
+The upload is rejected if it is not an application image, is for another chip, or was built for
+another board. If the new firmware does not reach the network for one minute, the next restart
+goes back to the previous version.
+
+The first version with this page has to be installed over USB. It needs a flash layout with two
+app slots, which 4 MB boards other than `esp32-2432s028-2usb` do not have yet; there the page says so. Change the default password on the
+settings page: anyone on your network who knows it can install firmware.
 
 ## Home Assistant
 

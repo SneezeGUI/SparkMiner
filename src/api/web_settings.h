@@ -161,7 +161,7 @@ static void handleSettingsGet() {
     s.reserve(2600);
 
     s = SETTINGS_HEAD;
-    s += "<h1>SparkMiner Settings</h1><p class='note'><a href='/'>&larr; Status</a> &middot; ";
+    s += "<h1>SparkMiner Settings</h1><p class='note'><a href='/'>&larr; Status</a> &middot; <a href='/update'>Firmware update</a> &middot; ";
     htmlEsc(s, s_hostname);
     s += " &middot; " AUTO_VERSION "</p><form method='POST' action='/settings'>";
 
