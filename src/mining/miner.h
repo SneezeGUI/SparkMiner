@@ -41,6 +41,12 @@ void miner_start_job(const stratum_job_t *job);
 void miner_stop();
 
 /**
+ * Pause mining and ignore new jobs (firmware update).
+ * After resuming, mining starts with the next job from the pool.
+ */
+void miner_set_paused(bool paused);
+
+/**
  * Check if mining is active
  */
 bool miner_is_running();
@@ -49,6 +55,20 @@ bool miner_is_running();
  * Get current mining statistics
  */
 mining_stats_t* miner_get_stats();
+
+/**
+ * Per-core counters and correctness of the hardware SHA loop (classic ESP32).
+ * A correct loop reports one candidate per 65536 hashes on average;
+ * hwUnconfirmed counts candidates the software check rejected.
+ */
+typedef struct {
+    uint64_t hashesCore0;
+    uint64_t hashesCore1;
+    uint32_t hwCandidates;
+    uint32_t hwUnconfirmed;
+    const char *shaLoop;    // "" where there is no loop to choose
+} miner_core_stats_t;
+void miner_get_core_stats(miner_core_stats_t *out);
 
 /**
  * Mining task for Core 0 (software SHA, lower priority)

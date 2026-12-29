@@ -2,6 +2,23 @@
 
 All notable changes to SparkMiner will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Local stats API and settings page** (issue #12, opt-in, default OFF): AxeOS-compatible `/api/system/info` and `/api/system/statistics`, native `/api/sparkminer`, `/api/log`, mDNS announcement and an authenticated `/settings` page (WiFi, pools, display, access). See `WEB_API.md`.
+- **LILYGO T-Display S3 compact layout** for the 170x320 panel (landscape and portrait) and a second-button backlight toggle.
+- **Firmware update over the network** at `/update` (same login as `/settings`): checks chip, board and image type before writing, and returns to the previous firmware if the new one does not come up. The first install of a version with this feature still needs USB. The CYD 2-USB target now uses a flash layout with two app slots (`partitions_4mb_ota.csv`).
+
+### Changed
+- **Faster mining on the classic ESP32 (chip revision 3)**: core 1 uses the timed hardware SHA loop from [NerdMiner-Modded](https://github.com/HenrysCat/NerdMiner-Modded) (MIT) and core 0 its assembly software SHA. The loop is checked with a known answer at start and against software for every candidate, and falls back to slower loops if it is ever wrong. `/api/sparkminer` reports `sha_loop`, `hw_candidates` and `hw_unconfirmed`.
+- The miner task owns the SHA peripheral; TLS hashes in software instead of sharing the registers.
+
+### Fixed
+- **ESP32-S3 hashrate**: `miner_sha256_header` runs from IRAM. The ~20 KB straight-line hot path thrashed the 16 KB instruction cache and limited the S3 to ~1.3 KH/s; it now reaches ~49 KH/s.
+- Pool URL accepts `host:port` and `stratum+tcp://` prefixes.
+- **Backup pool never took over**: failover waited for 30 s since the last connection attempt, but the retry loop runs every 10-20 s and reset that timer. It now counts from the first failure and also covers a primary that accepts the connection but rejects the handshake.
+- Backup wallet is really optional: when empty, the main wallet is used (before, the backup pool was silently ignored).
+
 ## [v2.9.6-pre] - 2026-09-19
 
 ### Fixed

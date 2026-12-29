@@ -26,7 +26,13 @@
 #include "sha256_asm.h"  // Pipelined assembly mining (Core 1) - ESP32
 #include "sha256_pipelined_s3.h"  // Pipelined assembly mining (Core 1) - ESP32-S3
 #include "miner_sha256.h"  // BitsyMiner software SHA-256 (verification + Core 0)
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#include "sha256_timed_esp32.h"  // Timed assembly mining (Core 1) + prefilter (Core 0)
+#include <sha/sha_parallel_engine.h>
+#include <driver/periph_ctrl.h>
+#endif
 #include "../stratum/stratum.h"
+#include "../api/web_api.h"
 #include "board_config.h"
 
 // ============================================================
@@ -40,14 +46,9 @@
 
 // Mining state
 static volatile bool s_miningActive = false;
+static volatile bool s_miningPaused = false;    // Firmware update in progress
 static volatile bool s_core0Mining = false;
 static volatile bool s_core1Mining = false;
-
-// Hardware SHA mutex for dual-core sharing
-// Core 1 holds this during pipelined mining bursts
-// Core 0 can grab it during Core 1's yield periods
-static SemaphoreHandle_t s_shaMutex = NULL;
-static volatile bool s_core1HasSha = false;  // Fast check to avoid mutex overhead
 
 // Current job
 static block_header_t s_pendingBlock;
@@ -70,6 +71,26 @@ static mining_stats_t s_stats = {0};
 // DEBUG: Per-core hash counters to verify counting (non-static for extern access)
 volatile uint64_t s_core0Hashes = 0;
 volatile uint64_t s_core1Hashes = 0;
+static portMUX_TYPE s_hashMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Both cores add to the same 64-bit total, so it needs a lock; callers batch.
+static void addHashes(volatile uint64_t *coreCounter, uint32_t count) {
+    portENTER_CRITICAL(&s_hashMux);
+    s_stats.hashes += count;
+    *coreCounter += count;
+    portEXIT_CRITICAL(&s_hashMux);
+}
+
+#if defined(CONFIG_IDF_TARGET_ESP32)
+static sha_timed_ctx_t s_shaCtx;
+#endif
+
+static void stopHashing() {
+    s_miningActive = false;
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    s_shaCtx.run = 0;  // the assembly loop checks this for every nonce
+#endif
+}
 
 // Nonce ranges for dual-core
 static unsigned long s_startNonce[2] = {0, 0x80000000};
@@ -311,6 +332,7 @@ static void hashCheck(const char *jobId, sha256_hash_t *ctx, uint32_t timestamp,
 
         double shareDiff = getDifficulty(ctx);
         Serial.printf("[MINER] Share found! Diff: %.4f (pool: %.4f) Nonce: %08x\n", shareDiff, s_poolDifficulty, nonce);
+        web_api_log("MINER share found diff=%.6g pool=%.6g nonce=%08x", shareDiff, s_poolDifficulty, (unsigned)nonce);
 
         // Debug logging for share validation (Issue #5 investigation)
         #if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(DEBUG_SHARE_VALIDATION)
@@ -339,6 +361,126 @@ static void hashCheck(const char *jobId, sha256_hash_t *ctx, uint32_t timestamp,
     // Always track best difficulty for stats
     compareBestDifficulty(ctx);
 }
+
+// ============================================================
+// Hardware SHA loops (classic ESP32)
+// ============================================================
+
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#define SHA_TEXT_REGS ((volatile uint32_t *)0x3FF03000)
+#define SHA_CHUNK_NONCES 16384u         // ~17 ms; also the counter resolution
+#define SHA_YIELD_NONCES (1024u * 1024u)
+
+// The previous BUSY-polling loop behind the same interface. It stops only on a
+// candidate or when mining stops, so it can overrun the budget.
+static uint32_t shaMinePolled(volatile uint32_t *sha_base, sha_timed_ctx_t *ctx) {
+    volatile uint64_t counted = 0;
+    bool candidate = sha256_pipelined_mine_v3(sha_base, ctx->hdr, &ctx->nonce, &counted, &s_miningActive);
+    ctx->budget -= (uint32_t)counted;   // may wrap; the caller subtracts it again
+    periph_module_reset(PERIPH_SHA_MODULE);
+    return candidate;
+}
+
+typedef uint32_t (*sha_mine_fn)(volatile uint32_t *sha_base, sha_timed_ctx_t *ctx);
+static const struct { sha_mine_fn fn; const char *name; } s_shaLoops[] = {
+    { sha256_timed_mine,        "timed" },
+    { sha256_timed_mine_margin, "timed+2" },
+    { sha256_timed_mine_wide,   "timed+14" },
+    { shaMinePolled,            "polled" },
+};
+#define SHA_LOOP_POLLED 3
+#ifndef SHA_LOOP_FIRST
+    #define SHA_LOOP_FIRST 0    // 0-3: loop to start with, for A/B measurements
+#endif
+static volatile uint32_t s_shaLoop = SHA_LOOP_FIRST;
+static volatile uint32_t s_hwCandidates = 0;
+static volatile uint32_t s_hwUnconfirmed = 0;
+
+// Known-answer test from NerdMiner-Modded: with hdr[i] = 0x9E3779B9 * (i + 1)
+// these are the only candidates among 262144 nonces from 0x1000 up.
+static const uint32_t s_katExpected[] = {0xa94c, 0xe496, 0x1f476, 0x302f0, 0x35af9, 0x3cf5c};
+#define KAT_COUNT (sizeof(s_katExpected) / sizeof(s_katExpected[0]))
+#define KAT_FIRST_NONCE 0x1000u
+
+static bool shaLoopSelfTest(sha_mine_fn fn) {
+    static sha_timed_ctx_t c;
+
+    for (uint32_t i = 0; i < 20; i++) c.hdr[i] = 0x9E3779B9u * (i + 1);
+    c.nonce = KAT_FIRST_NONCE;
+    c.budget = 262144;
+    c.pad = 0x80000000u;
+    c.run = 1;
+    size_t found = 0;
+    while (c.budget > 0 && fn(SHA_TEXT_REGS, &c)) {
+        if (found >= KAT_COUNT || c.nonce - 1 - KAT_FIRST_NONCE != s_katExpected[found]) return false;
+        found++;
+    }
+    return found == KAT_COUNT && c.budget == 0;
+}
+
+// Same test for the software prefilter: it must accept the known candidates
+// and agree with miner_sha256_header() on their neighbours.
+static bool shaPrefilterSelfTest() {
+    block_header_t hb;
+    sha256_hash_t midstate, out;
+    uint32_t bake[15];
+    uint32_t *words = (uint32_t *)&hb;
+
+    for (uint32_t i = 0; i < 20; i++) words[i] = __builtin_bswap32(0x9E3779B9u * (i + 1));
+    miner_sha256_midstate(&midstate, &hb);
+    miner_sha256d_bake(midstate.hash, (const uint8_t *)&hb + 64, bake);
+    for (size_t k = 0; k < KAT_COUNT; k++) {
+        const uint32_t nonce = KAT_FIRST_NONCE + s_katExpected[k];
+        for (uint32_t n = nonce - 16; n <= nonce + 16; n++) {
+            hb.nonce = __builtin_bswap32(n);
+            const bool pass = miner_sha256d_prefilter(midstate.hash, (const uint8_t *)&hb + 64, bake);
+            if (pass != (n == nonce)) return false;
+            if (pass != miner_sha256_header(&midstate, &out, &hb)) return false;
+        }
+    }
+    return true;
+}
+
+static void shaSelectLoop() {
+    uint32_t n = SHA_LOOP_FIRST;
+    // Before revision 3, raw DPORT reads on one core can corrupt peripheral
+    // reads on the other; the self-test cannot see that.
+    if (ESP.getChipRevision() < 3) n = SHA_LOOP_POLLED;
+    while (n < SHA_LOOP_POLLED) {
+        bool ok = false;
+        for (int i = 0; i < 3 && !ok; i++) ok = shaLoopSelfTest(s_shaLoops[n].fn);
+        if (ok) break;
+        Serial.printf("[MINER1] SHA loop '%s' failed its self-test\n", s_shaLoops[n].name);
+        web_api_log("MINER SHA loop %s failed its self-test", s_shaLoops[n].name);
+        n++;
+    }
+    s_shaLoop = n;
+    Serial.printf("[MINER1] SHA loop: %s\n", s_shaLoops[n].name);
+    web_api_log("MINER SHA loop: %s", s_shaLoops[n].name);
+}
+
+// The share of candidates that software does not confirm estimates how many
+// hashes the loop gets wrong. If it is ever significant, use the next loop.
+static void shaLoopHealth(bool confirmed) {
+    static uint32_t hits = 0, bad = 0;
+    s_hwCandidates++;
+    hits++;
+    if (!confirmed) {
+        s_hwUnconfirmed++;
+        bad++;
+    }
+    if (hits < 256) return;
+    if (bad >= 8 && s_shaLoop < SHA_LOOP_POLLED) {
+        s_shaLoop++;
+        Serial.printf("[MINER1] %u of %u candidates wrong, SHA loop now: %s\n",
+                      (unsigned)bad, (unsigned)hits, s_shaLoops[s_shaLoop].name);
+        web_api_log("MINER %u of %u candidates wrong, SHA loop now %s",
+                    (unsigned)bad, (unsigned)hits, s_shaLoops[s_shaLoop].name);
+    }
+    hits = bad = 0;
+}
+
+#endif // CONFIG_IDF_TARGET_ESP32
 
 // ============================================================
 // Public API
@@ -385,7 +527,6 @@ void run_sha_benchmark() {
 
 void miner_init() {
     s_jobMutex = xSemaphoreCreateMutex();
-    s_shaMutex = xSemaphoreCreateMutex();  // For dual-core hardware SHA sharing
     s_stats.startTime = millis();
 
     // Initialize hardware SHA-256 peripheral
@@ -395,7 +536,6 @@ void miner_init() {
     sha256_s3_dma_test();
 
     Serial.println("[MINER] Initialized (Hardware SHA-256 via direct register access)");
-    Serial.println("[MINER] Dual-core hardware SHA sharing enabled");
 
 #ifdef BENCHMARK_SHA_VERSIONS
     run_sha_benchmark();
@@ -403,10 +543,10 @@ void miner_init() {
 }
 
 void miner_start_job(const stratum_job_t *job) {
-    if (!job) return;
+    if (!job || s_miningPaused) return;
 
     // Wait for any active mining to stop
-    s_miningActive = false;
+    stopHashing();
     while (s_core0Mining || s_core1Mining) {
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
@@ -456,11 +596,16 @@ void miner_start_job(const stratum_job_t *job) {
 
     xSemaphoreGive(s_jobMutex);
 
-    s_miningActive = true;
+    s_miningActive = !s_miningPaused;
 }
 
 void miner_stop() {
-    s_miningActive = false;
+    stopHashing();
+}
+
+void miner_set_paused(bool paused) {
+    s_miningPaused = paused;
+    if (paused) stopHashing();
 }
 
 bool miner_is_running() {
@@ -471,11 +616,28 @@ mining_stats_t *miner_get_stats() {
     return &s_stats;
 }
 
+void miner_get_core_stats(miner_core_stats_t *out) {
+    portENTER_CRITICAL(&s_hashMux);
+    out->hashesCore0 = s_core0Hashes;
+    out->hashesCore1 = s_core1Hashes;
+    portEXIT_CRITICAL(&s_hashMux);
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    out->hwCandidates = s_hwCandidates;
+    out->hwUnconfirmed = s_hwUnconfirmed;
+    out->shaLoop = s_shaLoops[s_shaLoop].name;
+#else
+    out->hwCandidates = 0;
+    out->hwUnconfirmed = 0;
+    out->shaLoop = "";
+#endif
+}
+
 void miner_set_difficulty(double diff) {
     if (!isnan(diff) && !isinf(diff) && diff > 0) {
         s_poolDifficulty = diff;
         setPoolTarget();
         Serial.printf("[MINER] Pool difficulty set to: %.6f\n", diff);
+        web_api_log("MINER pool difficulty set to %.8g", diff);
     }
 }
 
@@ -489,28 +651,31 @@ void miner_set_extranonce(const char *extraNonce1, int extraNonce2Size) {
 }
 
 // ============================================================
-// Mining Task - Core 0 (Hybrid: Hardware SHA when available, Software fallback)
+// Mining Task - Core 0 (software SHA)
 // ============================================================
 
 void miner_task_core0(void *param) {
     block_header_t hb;
     sha256_hash_t ctx;
     sha256_hash_t sw_midstate;  // Software midstate for fallback
-    uint32_t hw_midstate[8];    // Hardware midstate for opportunistic HW SHA
     char jobId[MAX_JOB_ID_LEN];
     uint32_t minerId = 0;
     uint32_t yieldCounter = 0;
-    uint32_t hwHashes = 0;  // Track hardware SHA usage
-    uint32_t swHashes = 0;  // Track software SHA usage
 
-    Serial.printf("[MINER0] Started on core %d (HYBRID HW/SW SHA, priority %d)\n",
+    Serial.printf("[MINER0] Started on core %d (software SHA, priority %d)\n",
                   xPortGetCoreID(), uxTaskPriorityGet(NULL));
+
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    const bool usePrefilter = shaPrefilterSelfTest();
+    Serial.printf("[MINER0] Assembly prefilter: %s\n", usePrefilter ? "ok" : "self-test failed, not used");
+    web_api_log("MINER software prefilter: %s", usePrefilter ? "ok" : "self-test failed");
+#endif
 
     // Wait for first job
     while (!s_miningActive) {
         vTaskDelay(100 / portTICK_PERIOD_MS);
     }
-    Serial.println("[MINER0] Got first job, starting hybrid mining (HW when Core 1 yields)");
+    Serial.println("[MINER0] Got first job, starting software mining");
 
     while (true) {
         if (!s_miningActive) {
@@ -528,43 +693,37 @@ void miner_task_core0(void *param) {
         hb.nonce = s_startNonce[minerId];
         xSemaphoreGive(s_jobMutex);
 
-        // Always compute SOFTWARE midstate (for fallback and verification)
         miner_sha256_midstate(&sw_midstate, &hb);
 
-        // Prepare byte-swapped header for hardware SHA
-        uint32_t header_swapped[20];
-        uint32_t *header_words = (uint32_t *)&hb;
-        for (int i = 0; i < 20; i++) {
-            header_swapped[i] = __builtin_bswap32(header_words[i]);
-        }
-
-        // Try to compute hardware midstate if we can grab the mutex
-        bool hasHwMidstate = false;
-        if (!s_core1HasSha && xSemaphoreTake(s_shaMutex, 0) == pdTRUE) {
-            sha256_ll_acquire();
-            sha256_ll_midstate(hw_midstate, (const uint8_t *)header_swapped);
-            sha256_ll_release();
-            xSemaphoreGive(s_shaMutex);
-            hasHwMidstate = true;
-        }
+#if defined(CONFIG_IDF_TARGET_ESP32)
+        uint32_t bake[15];
+        miner_sha256d_bake(sw_midstate.hash, (const uint8_t *)&hb + 64, bake);
+#endif
 
         while (s_miningActive) {
             // Pure software SHA - no hardware contention with Core 1
+#if defined(CONFIG_IDF_TARGET_ESP32)
+            // The assembly prefilter rejects all but 1 in 65536 nonces
+            if ((!usePrefilter || miner_sha256d_prefilter(sw_midstate.hash, (const uint8_t *)&hb + 64, bake)) &&
+                miner_sha256_header(&sw_midstate, &ctx, &hb)) {
+#else
             if (miner_sha256_header(&sw_midstate, &ctx, &hb)) {
+#endif
                 hashCheck(jobId, &ctx, hb.timestamp, hb.nonce);
             }
             hb.nonce++;
-            s_stats.hashes++;
-            s_core0Hashes++;  // DEBUG: Track Core 0 contribution
             yieldCounter++;
 
             // Yield every 256 hashes to let monitor/WiFi tasks run
             if (yieldCounter >= CORE_0_YIELD_COUNT) {
+                addHashes(&s_core0Hashes, yieldCounter);
                 yieldCounter = 0;
                 vTaskDelay(1);  // Must use vTaskDelay(1), not taskYIELD()
             }
         }
 
+        addHashes(&s_core0Hashes, yieldCounter);
+        yieldCounter = 0;
         s_core0Mining = false;
         vTaskDelay(20 / portTICK_PERIOD_MS);
     }
@@ -577,162 +736,77 @@ void miner_task_core0(void *param) {
 #if defined(CONFIG_IDF_TARGET_ESP32)
 // Pipelined assembly mining for standard ESP32 (Xtensa LX6)
 
-// Software double SHA-256 for share verification (matches BitsyMiner pattern)
-// Uses original un-swapped header - mbedtls does its own internal byte-swapping
-// Output format matches ll_read_digest_if: word-wise byte swap, not byte reversal
-static bool IRAM_ATTR verify_share_software(block_header_t *hdr, uint32_t nonce, sha256_hash_t *hash_out) {
-    sha256_hash_t first_hash, second_hash;
-
-    // Set the candidate nonce in the header
-    hdr->nonce = nonce;
-
-    // First SHA-256 of 80-byte header
-    sha256(&first_hash, (const uint8_t *)hdr, 80);
-
-    // Second SHA-256 of first hash (double SHA)
-    sha256(&second_hash, first_hash.bytes, 32);
-
-    // Format output to match ll_read_digest_if:
-    // ESP32 hardware stores hash in reverse word order (H0 at index 7, H7 at index 0)
-    // Each word is byte-swapped from big-endian (SHA output) to little-endian (CPU native)
-    uint32_t *words = (uint32_t *)second_hash.bytes;
-    uint32_t *out = (uint32_t *)hash_out->bytes;
-    // Reverse word order AND byte-swap each word
-    out[7] = __builtin_bswap32(words[0]);  // H0 -> out[7]
-    out[6] = __builtin_bswap32(words[1]);  // H1 -> out[6]
-    out[5] = __builtin_bswap32(words[2]);  // H2 -> out[5]
-    out[4] = __builtin_bswap32(words[3]);  // H3 -> out[4]
-    out[3] = __builtin_bswap32(words[4]);  // H4 -> out[3]
-    out[2] = __builtin_bswap32(words[5]);  // H5 -> out[2]
-    out[1] = __builtin_bswap32(words[6]);  // H6 -> out[1]
-    out[0] = __builtin_bswap32(words[7]);  // H7 -> out[0]
-
-    // Early check matches ll_read_digest_if: check upper bytes of out[7] (which is H0)
-    // For valid share, H0's upper bytes (hash[31], hash[30]) should be zero
-    return (hash_out->bytes[31] == 0 && hash_out->bytes[30] == 0);
-}
 
 void miner_task_core1(void *param) {
-    block_header_t hb;
-    block_header_t hbVerify;  // BitsyMiner pattern: keep UNSWAPPED copy for verification
+    block_header_t hb;          // unswapped, for software verification
     sha256_hash_t ctx;
     sha256_hash_t midstate;
     char jobId[MAX_JOB_ID_LEN];
-    uint32_t minerId = 1;
+    const uint32_t minerId = 1;
+    uint32_t sinceYield = 0;
 
-    Serial.printf("[MINER1] Started on core %d (PIPELINED ASM v3, priority %d)\n",
+    Serial.printf("[MINER1] Started on core %d (hardware SHA, priority %d)\n",
                   xPortGetCoreID(), uxTaskPriorityGet(NULL));
 
-    // Enable SHA peripheral clock and clear reset
-    DPORT_REG_SET_BIT(DPORT_PERI_CLK_EN_REG, DPORT_PERI_EN_SHA);
-    DPORT_REG_CLR_BIT(DPORT_PERI_RST_EN_REG, DPORT_PERI_EN_SHA | DPORT_PERI_EN_SECUREBOOT);
-
-    // Wait for first job
-    while (!s_miningActive) {
-        vTaskDelay(100 / portTICK_PERIOD_MS);
-    }
-    Serial.println("[MINER1] Got first job, starting pipelined mining v3");
-
-    // SHA peripheral base address
-    volatile uint32_t *sha_base = (volatile uint32_t *)0x3FF03000;  // SHA_TEXT_BASE
+    // This task owns the SHA peripheral from here on. All three engines share
+    // its text registers; mbedTLS finds them locked and hashes in software.
+    esp_sha_lock_engine(SHA1);
+    esp_sha_lock_engine(SHA2_256);
+    esp_sha_lock_engine(SHA2_512);
+    periph_module_reset(PERIPH_SHA_MODULE);
+    shaSelectLoop();
 
     while (true) {
         if (!s_miningActive) {
-            s_core1HasSha = false;  // Release SHA indicator when not mining
             vTaskDelay(100 / portTICK_PERIOD_MS);
             continue;
         }
 
         s_core1Mining = true;
 
-        // Copy job data
         xSemaphoreTake(s_jobMutex, portMAX_DELAY);
         memcpy(&hb, &s_pendingBlock, sizeof(block_header_t));
-        memcpy(&hbVerify, &s_pendingBlock, sizeof(block_header_t));  // Keep UNSWAPPED for verification!
         strncpy(jobId, s_currentJobId, MAX_JOB_ID_LEN);
         xSemaphoreGive(s_jobMutex);
 
-        // BitsyMiner pattern: Compute SOFTWARE midstate on UNSWAPPED header (for verification)
-        miner_sha256_midstate(&midstate, &hbVerify);
+        miner_sha256_midstate(&midstate, &hb);
 
-        // Create byte-swapped header for hardware SHA (pipelined mining)
-        uint32_t header_swapped[20];
-        uint32_t *header_words = (uint32_t *)&hb;
+        const uint32_t *header_words = (const uint32_t *)&hb;
         for (int i = 0; i < 20; i++) {
-            header_swapped[i] = __builtin_bswap32(header_words[i]);
+            s_shaCtx.hdr[i] = __builtin_bswap32(header_words[i]);
         }
-
-        // Set starting nonce (in swapped format for hardware)
-        uint32_t nonce_swapped = __builtin_bswap32(s_startNonce[minerId]);
-
-        // Acquire SHA mutex and set fast-check flag
-        xSemaphoreTake(s_shaMutex, portMAX_DELAY);
-        s_core1HasSha = true;
-
-        // Re-initialize SHA hardware before loop
-        // Only re-init if SHA was actually disabled
-        if (!(DPORT_REG_READ(DPORT_PERI_CLK_EN_REG) & DPORT_PERI_EN_SHA)) {
-            DPORT_REG_SET_BIT(DPORT_PERI_CLK_EN_REG, DPORT_PERI_EN_SHA);
-            DPORT_REG_CLR_BIT(DPORT_PERI_RST_EN_REG, DPORT_PERI_EN_SHA | DPORT_PERI_EN_SECUREBOOT);
-        }
+        s_shaCtx.nonce = __builtin_bswap32(s_startNonce[minerId]);
+        s_shaCtx.pad = 0x80000000u;
+        s_shaCtx.run = 1;
+        // stopHashing() clears s_miningActive first and run second, so either
+        // the loop sees run == 0 or the check below sees the flag.
+        if (!s_miningActive) s_shaCtx.run = 0;
 
         while (s_miningActive) {
-            // Track hash count before v3 call for per-core stats
-            uint64_t hashBefore = s_stats.hashes;
+            s_shaCtx.budget = SHA_CHUNK_NONCES;
+            const uint32_t firstNonce = s_shaCtx.nonce;
+            const bool candidate = s_shaLoops[s_shaLoop].fn(SHA_TEXT_REGS, &s_shaCtx);
+            const uint32_t done = s_shaCtx.nonce - firstNonce;
+            addHashes(&s_core1Hashes, done);
 
-            // Run pipelined assembly mining loop v3 (working version)
-            // NOTE: v4 midstate injection does NOT work on ESP32 - SHA_LOAD copies
-            // FROM internal state TO SHA_TEXT, there's no way to restore a midstate
-            bool candidate = sha256_pipelined_mine_v3(
-                sha_base,
-                header_swapped,
-                &nonce_swapped,
-                &s_stats.hashes,
-                &s_miningActive
-            );
-
-            // Track Core 1 hash contribution
-            s_core1Hashes += (s_stats.hashes - hashBefore);
-
-            if (!s_miningActive) break;
+            // done == 0: stopped and restarted in between, load the new job
+            if (!s_miningActive || done == 0) break;
 
             if (candidate) {
-                // BitsyMiner pattern: The assembly incremented nonce BEFORE exiting, so use nonce-1
-                uint32_t candidate_nonce_swapped = nonce_swapped - 1;
-                uint32_t candidate_nonce_native = __builtin_bswap32(candidate_nonce_swapped);
-
-                // BitsyMiner CRITICAL pattern: Verify with SOFTWARE SHA on UNSWAPPED header
-                // This is what the pool computes, so hashes MUST match!
-                hbVerify.nonce = candidate_nonce_native;
-                if (miner_sha256_header(&midstate, &ctx, &hbVerify)) {
-                    // SOFTWARE verified share - submit it
-                    hashCheck(jobId, &ctx, hbVerify.timestamp, candidate_nonce_native);
-                }
-
-                // Re-init pipelined SHA hardware
-                DPORT_REG_SET_BIT(DPORT_PERI_CLK_EN_REG, DPORT_PERI_EN_SHA);
-                DPORT_REG_CLR_BIT(DPORT_PERI_RST_EN_REG, DPORT_PERI_EN_SHA | DPORT_PERI_EN_SECUREBOOT);
+                // The loop only looks at 16 bits; the software hash decides
+                hb.nonce = __builtin_bswap32(s_shaCtx.nonce - 1);
+                const bool confirmed = miner_sha256_header(&midstate, &ctx, &hb);
+                shaLoopHealth(confirmed);
+                if (confirmed) hashCheck(jobId, &ctx, hb.timestamp, hb.nonce);
             }
 
-            // Yield periodically to prevent WDT
-            // The ASM function returns every ~65k hashes (on partial match),
-            // so we yield every 16 iterations (approx 1M hashes)
-            static uint32_t loop_iter = 0;
-            if (++loop_iter >= 16) {
-                loop_iter = 0;
+            // Let the idle task run about once per second
+            sinceYield += done;
+            if (sinceYield >= SHA_YIELD_NONCES) {
+                sinceYield = 0;
                 vTaskDelay(1);
-                // Re-init after yield
-                // Only re-init if SHA was actually disabled
-                if (!(DPORT_REG_READ(DPORT_PERI_CLK_EN_REG) & DPORT_PERI_EN_SHA)) {
-                    DPORT_REG_SET_BIT(DPORT_PERI_CLK_EN_REG, DPORT_PERI_EN_SHA);
-                    DPORT_REG_CLR_BIT(DPORT_PERI_RST_EN_REG, DPORT_PERI_EN_SHA | DPORT_PERI_EN_SECUREBOOT);
-                }
             }
         }
-
-        // Release SHA mutex when done
-        s_core1HasSha = false;
-        xSemaphoreGive(s_shaMutex);
 
         s_core1Mining = false;
         vTaskDelay(20 / portTICK_PERIOD_MS);
