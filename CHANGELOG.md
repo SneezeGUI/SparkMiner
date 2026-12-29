@@ -11,6 +11,8 @@ All notable changes to SparkMiner will be documented in this file.
 ### Fixed
 - **ESP32-S3 hashrate**: `miner_sha256_header` runs from IRAM. The ~20 KB straight-line hot path thrashed the 16 KB instruction cache and limited the S3 to ~1.3 KH/s; it now reaches ~49 KH/s.
 - Pool URL accepts `host:port` and `stratum+tcp://` prefixes.
+- **Backup pool never took over**: failover waited for 30 s since the last connection attempt, but the retry loop runs every 10-20 s and reset that timer. It now counts from the first failure and also covers a primary that accepts the connection but rejects the handshake.
+- Backup wallet is really optional: when empty, the main wallet is used (before, the backup pool was silently ignored).
 
 ## [v2.9.6-pre] - 2026-09-19
 

@@ -537,7 +537,7 @@ void stratum_init() {
 void stratum_task(void *param) {
     WiFiClient client;
     bool usingBackup = false;
-    uint32_t lastConnectAttempt = 0;
+    uint32_t primaryFailSince = 0;      // millis() of the first failed primary attempt, 0 = primary OK
     uint32_t backupConnectTime = 0;
 
     Serial.printf("[STRATUM] Task started on core %d\n", xPortGetCoreID());
@@ -615,6 +615,7 @@ void stratum_task(void *param) {
             }
 
             usingBackup = false;
+            uint32_t attemptStart = millis();
 
             Serial.printf("[STRATUM] Connecting to %s:%d...\n",
                 s_primaryPool.url, s_primaryPool.port);
@@ -624,6 +625,7 @@ void stratum_task(void *param) {
             if (client.connect(s_primaryPool.url, s_primaryPool.port, 10000)) {
                 if (subscribe(client, s_primaryPool.wallet, s_primaryPool.password, s_primaryPool.workerName)) {
                     s_isConnected = true;
+                    primaryFailSince = 0;
                     s_lastActivity = millis();
                     safeStrCpy(s_currentPoolUrl, s_primaryPool.url, MAX_POOL_URL_LEN);
                     Serial.println("[STRATUM] Connected to primary pool");
@@ -635,11 +637,18 @@ void stratum_task(void *param) {
             } else {
                 Serial.println("[STRATUM] Connection failed");
                 web_api_log("STRATUM connect to %.60s:%d failed (DNS or TCP)", s_primaryPool.url, s_primaryPool.port);
+            }
 
-                // Try backup pool after 30s of failures
-                if (s_hasBackupPool && (millis() - lastConnectAttempt > POOL_FAILOVER_MS)) {
+            if (!s_isConnected) {
+                // Fail over once the primary has been failing for POOL_FAILOVER_MS.
+                // Measured from the first failure: the retry loop itself is shorter
+                // than the failover time, so time since the last attempt never gets there.
+                if (primaryFailSince == 0) primaryFailSince = attemptStart ? attemptStart : 1;
+
+                if (s_hasBackupPool && (millis() - primaryFailSince >= POOL_FAILOVER_MS)) {
                     Serial.printf("[STRATUM] Trying backup: %s:%d\n",
                         s_backupPool.url, s_backupPool.port);
+                    web_api_log("STRATUM trying backup %.60s:%d", s_backupPool.url, s_backupPool.port);
 
                     // STABILITY FIX: Use connect timeout (10s)
                     if (client.connect(s_backupPool.url, s_backupPool.port, 10000)) {
@@ -652,13 +661,14 @@ void stratum_task(void *param) {
                             Serial.println("[STRATUM] Connected to backup pool");
                             web_api_log("STRATUM connected to backup %.60s:%d", s_backupPool.url, s_backupPool.port);
                         } else {
+                            web_api_log("STRATUM handshake with backup %.60s failed (subscribe/authorize)", s_backupPool.url);
                             client.stop();
                         }
+                    } else {
+                        web_api_log("STRATUM connect to backup %.60s:%d failed (DNS or TCP)", s_backupPool.url, s_backupPool.port);
                     }
                 }
             }
-
-            lastConnectAttempt = millis();
 
             if (!s_isConnected) {
                 vTaskDelay(10000 / portTICK_PERIOD_MS);
@@ -680,11 +690,19 @@ void stratum_task(void *param) {
                     std::swap(client, testClient);
                     testClient.stop();  // Clean up the old (now empty) client
                     usingBackup = false;
+                    primaryFailSince = 0;
+                    s_lastActivity = millis();
                     safeStrCpy(s_currentPoolUrl, s_primaryPool.url, MAX_POOL_URL_LEN);
                     Serial.println("[STRATUM] Switched back to primary pool");
+                    web_api_log("STRATUM switched back to primary %.60s:%d", s_primaryPool.url, s_primaryPool.port);
                     continue;
                 } else {
+                    // The failed handshake may have replaced extranonce and difficulty,
+                    // so the backup session has to be set up again.
+                    web_api_log("STRATUM handshake with %.60s failed, staying on backup", s_primaryPool.url);
                     testClient.stop();
+                    client.stop();
+                    continue;
                 }
             }
             backupConnectTime = millis();  // Try again later

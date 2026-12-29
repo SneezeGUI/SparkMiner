@@ -403,7 +403,8 @@ void setup() {
     miner_config_t *config = nvs_config_get();
     stratum_set_pool(config->poolUrl, config->poolPort, config->wallet, config->poolPassword, config->workerName);
     stratum_set_backup_pool(config->backupPoolUrl, config->backupPoolPort,
-                           config->backupWallet, config->backupPoolPassword, config->workerName);
+                           config->backupWallet[0] ? config->backupWallet : config->wallet,   // Optional: defaults to the main wallet
+                           config->backupPoolPassword, config->workerName);
 
     // Initialize display early (needed for WiFi setup screen)
     #if (USE_DISPLAY || USE_OLED_DISPLAY || USE_EINK_DISPLAY)
